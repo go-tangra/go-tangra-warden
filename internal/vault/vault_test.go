@@ -554,7 +554,9 @@ func TestTokenRenewalAndRelogin(t *testing.T) {
 	if !relogged {
 		t.Fatal("no re-login after renewal failure")
 	}
-	// A failing re-login is logged (and the next watcher never starts).
+	// A failing re-login is logged and retried until vault accepts it again.
+	reloginMin, reloginMax = 50*time.Millisecond, 200*time.Millisecond
+	defer func() { reloginMin, reloginMax = time.Second, time.Minute }()
 	var buf syncBuf
 	c2, err := New(context.Background(), Options{Address: srv.URL, Mount: "warden", RoleID: "role", SecretID: "secret", AllowPlaintext: true, Logger: slog.New(slog.NewTextHandler(&buf, nil))})
 	if err != nil {
@@ -564,14 +566,23 @@ func TestTokenRenewalAndRelogin(t *testing.T) {
 	s.mu.Lock()
 	s.loginFail = true
 	s.mu.Unlock()
-	deadline = time.Now().Add(15 * time.Second)
+	waitFor(t, func() bool { return strings.Count(buf.String(), "re-login failed") >= 2 }, "re-login not retried")
+	s.mu.Lock()
+	s.loginFail = false
+	s.mu.Unlock()
+	waitFor(t, func() bool { return strings.Contains(buf.String(), "re-login succeeded") }, "re-login never recovered")
+}
+
+func waitFor(t *testing.T, cond func() bool, msg string) {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
-		if strings.Contains(buf.String(), "re-login failed") {
+		if cond() {
 			return
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(50 * time.Millisecond)
 	}
-	t.Fatal("re-login failure not logged")
+	t.Fatal(msg)
 }
 
 type syncBuf struct {
