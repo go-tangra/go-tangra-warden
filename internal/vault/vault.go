@@ -79,6 +79,8 @@ type Client struct {
 	mu       sync.Mutex
 	watcher  *api.LifetimeWatcher
 	loggedIn bool
+	closed   chan struct{}
+	once     sync.Once
 }
 
 // New builds the client and performs the first login.
@@ -114,7 +116,7 @@ func New(ctx context.Context, o Options) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("vault: approle: %w", err)
 	}
-	cl := &Client{api: c, kv: c.KVv2(o.Mount), mount: o.Mount, auth: auth, log: o.Logger}
+	cl := &Client{api: c, kv: c.KVv2(o.Mount), mount: o.Mount, auth: auth, log: o.Logger, closed: make(chan struct{})}
 	if err := cl.login(ctx); err != nil {
 		return nil, err
 	}
@@ -168,27 +170,62 @@ func (c *Client) login(ctx context.Context) error {
 	return nil
 }
 
-// watch renews the token and re-logs in when renewal ends.
+// Re-login backoff after renewal ends: a vault that lost leadership or ran out
+// of disk can refuse logins for a while, and giving up after one attempt left
+// the client without a token until a restart.
+var (
+	reloginMin = time.Second
+	reloginMax = time.Minute
+)
+
+// watch renews the token and, when renewal ends, logs in again, retrying
+// with backoff until it succeeds or the client is closed.
 func (c *Client) watch(w *api.LifetimeWatcher) {
 	for {
 		select {
+		case <-c.closed:
+			return
 		case err := <-w.DoneCh():
 			if err != nil {
 				c.log.Warn("vault token renewal ended", "err", err)
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			if err := c.login(ctx); err != nil {
-				c.log.Error("vault re-login failed", "err", err)
-			}
-			cancel()
+			c.relogin()
 			return
 		case <-w.RenewCh():
 		}
 	}
 }
 
+func (c *Client) relogin() {
+	delay := reloginMin
+	for attempt := 1; ; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err := c.login(ctx)
+		cancel()
+		if err == nil {
+			if attempt > 1 {
+				c.log.Info("vault re-login succeeded", "attempts", attempt)
+			}
+			return
+		}
+		c.log.Error("vault re-login failed", "err", err, "attempt", attempt, "retry_in", delay.String())
+		select {
+		case <-c.closed:
+			return
+		case <-time.After(delay):
+		}
+		delay *= 2
+		if delay > reloginMax {
+			delay = reloginMax
+		}
+	}
+}
+
 // Close stops the renewal watcher.
 func (c *Client) Close() {
+	if c.closed != nil {
+		c.once.Do(func() { close(c.closed) })
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.watcher != nil {
